@@ -14,16 +14,6 @@
 .equ KBBUF_LEN,   32            # Length of keyboard buffer
 .equ SENDBUF_LEN, 32            # Length of send buffer
 
-.macro enter
-addi sp, sp, -8
-sd ra, 0(sp)
-.endm
-
-.macro leave
-ld ra, 0(sp)
-addi sp, sp, 8
-.endm
-
 .section .text
 .global _start
 _start:
@@ -31,7 +21,7 @@ _start:
     csrr t0, mhartid
     bne t0, zero, .hang
 
-# Enable UART
+                                # Enable UART
     li t0, UART
     li t1, 0x00                 # Disable UART interrupts
     sb t1, IER(t0)
@@ -51,7 +41,7 @@ _start:
     li t1, 0x03                 # Enable UART interrupts
     sb t1, IER(t0)
 
-# Enable interrupts
+                                # Enable interrupts
     csrr t0, mstatus
     ori t0, t0, 0x08
     csrw mstatus, t0
@@ -62,7 +52,7 @@ _start:
     la t0, trap_handler         # Set trap handler
     csrw mtvec, t0
 
-# Configure the PLIC
+                                # Configure the PLIC
     li t0, PLIC                 # PLIC setup
     li t1, 1                    # https://wiki.osdev.org/PLIC
     sw t1, (UART_IRQ * 4)(t0)   # Set priority level of UART to 1
@@ -82,15 +72,17 @@ main:
     j .hang
 
 
-# I/O
-# uart_dbg
-#  - writes hex of a0 to serial out
-#
-# uart_emit
-#  - waits until THR is empty, then writes to out
-#
-# uart_getc
-#  - gets next char from keyboard queue, blocks if none
+#########################################################
+# I/O                                                   #
+# uart_dbg                                              #
+#  - writes hex of a0 to serial out                     #
+#                                                       #
+# uart_emit                                             #
+#  - waits until THR is empty, then writes to out       #
+#                                                       #
+# uart_getc                                             #
+#  - gets next char from keyboard queue, blocks if none #
+#########################################################
 
 uart_dbg:
     add sp, sp, -40
@@ -104,27 +96,27 @@ uart_dbg:
     li t1, 0xf000000000000000
     li t2, 16
 
-.dbg_loop:
-    beq t2, zero, .dbg_loop_done
+1:
+    beq t2, zero, 4f
     mv t3, a0
     and t3, t3, t1
     srli t3, t3, 60
 
     li t4, 9
-    bgtu t3, t4, .dbg_loop_alpha
+    bgtu t3, t4, 2f
     addi t3, t3, '0'
-    j .dbg_loop_e
+    j 3f
 
-.dbg_loop_alpha:
+2:
     addi t3, t3, '7'
 
-.dbg_loop_e:
+3:
     sb t3, THR(t0)
     add t2, t2, -1
     slli a0, a0, 4
-    j .dbg_loop
+    j 1b
 
-.dbg_loop_done:
+4:
     li t3, 0x0a
     sb t3, THR(t0)
 
@@ -140,8 +132,8 @@ uart_emit:
     la t0, sendbusy
     lbu t1, 0(t0)
 
-.emit_loop:
-    bne t1, zero, .emit_loop
+1:
+    bne t1, zero, 1b
     li t2, UART
     sb a0, THR(t2)
     addi t1, t1, 1
@@ -151,11 +143,10 @@ uart_emit:
 uart_getc:
     la t0, kbidx
 
-.uart_getc_poll:
+1:
     lbu t1, 0(t0)
-    beq t1, zero, .uart_getc_poll
+    beq t1, zero, 1b
 
-.uart_getc_done:
     addi t1, t1, -1
     la t2, kbbuf
     add t2, t2, t1
@@ -170,38 +161,42 @@ uart_handler:
     li t0, UART
     lbu t2, LSR(t0)
     andi t2, t2, 0b00100000
-    beq t2, zero, .uart_cont
+    beq t2, zero, 1f
     la t1, sendbusy
     sb zero, 0(t1)
 
-.uart_cont:
+1:
     lbu s1, IIR(t0)             # Save IIR, best to read once
     andi t1, s1, 0b00001110     # Received data
     li t2, 0b00000100
-    bne t1, t2, .uart_other
+    bne t1, t2, 3f
 
-    lbu t0, RBR(t0)
-    la t1, kbidx
-    lbu t1, 0(t1)
-    li t2, KBBUF_LEN
-    beq t1, t2, .uart_end       # Overflowed keyboard buffer
-    la t2, kbbuf
-    add t2, t1, t2
-    sb t0, 0(t2)
     la t2, kbidx
-    addi t1, t1, 1
-    sb t1, 0(t2)
-    j .uart_end
+    li t4, KBBUF_LEN
+2:
+    lbu t1, RBR(t0)
+    lbu t3, 0(t2)
+    beq t3, t4, 3f              # Overflowed keyboard buffer
+    la t5, kbbuf
+    add t5, t3, t5
+    sb t1, 0(t5)
+    addi t3, t3, 1
+    sb t3, 0(t2)
+    lbu t1, LSR(t0)
+    andi t1, t1, 1
+    bne t1, zero, 2b
 
-.uart_other:                    # Unimplemented interrupt
-
-.uart_end:
+3:
     ld ra, 0(sp)
     addi sp, sp, 8
     ret
 
-# Traps
-#  - UART interrupts
+
+#########################################################
+# Trap handler                                          #
+#  - UART interrupts                                    #
+#########################################################
+
 .align 4
 trap_handler:
     addi sp, sp, -120           # Save registers
@@ -224,21 +219,18 @@ trap_handler:
 
     csrr t0, mcause
     li t1, 0x800000000000000b
-    bne t0, t1, .trap_end       # If not an interrupt, return
+    bne t0, t1, 1f              # If not an interrupt, return
 
-    li t0, (PLIC + 0x200004)
+    li t0, (PLIC + 0x200004)    # Tell PLIC we claim the interrupt
     ld s0, 0(t0)
 
     li t2, UART_IRQ
-    bne s0, t2, .trap_other
+    bne s0, t2, 1f
     call uart_handler
-    j .trap_end
+    j 1f
 
-.trap_other:
-    # Other interrupts...
-
-.trap_end:
-    li t0, (PLIC + 0x200004)
+1:
+    li t0, (PLIC + 0x200004)    # Tell PLIC we completed interrupt
     sw s0, 0(t0)
 
     ld ra, 0(sp)                # Recall registers
