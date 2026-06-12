@@ -19,6 +19,7 @@ LD := $(TOOLCHAIN)-ld
 ASFLAGS := -march=rv64gc -g
 LDFLAGS := -T kernel/kernel.ld
 
+PREAMBLE := kernel/preamble.fth
 SRCS := kernel/entry.S
 OBJS := $(patsubst %.S,%.o,$(SRCS))
 
@@ -34,10 +35,10 @@ gdb: $(KERNEL)
 	$(GDB) $(GDBFLAGS) $<
 
 $(KERNEL): $(OBJS)
-	$(LD) $(LDFLAGS) -o $@ $^
+	$(LD) $(LDFLAGS) -o $@ $<
 
-%.o: %.S
-	$(AS) -c $(CFLAGS) $^ -o $@
+kernel/entry.o: kernel/entry.S $(PREAMBLE)
+	$(AS) -c $(ASFLAGS) $< -o $@
 
 .PHONY: clean
 clean:

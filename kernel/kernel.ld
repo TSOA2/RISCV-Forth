@@ -26,4 +26,7 @@ SECTIONS {
         *(.bss .bss.*)
         *(.sbss .sbss.*)
     }
+
+    DSTACK = . + 0x2000000;
+    RSTACK = . + 0x4000000;
 }

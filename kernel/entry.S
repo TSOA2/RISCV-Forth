@@ -1,6 +1,4 @@
-.equ BASE,      0x80000000         # Kernel loaded here
-.equ DSTACK,    (BASE + 0x4000000) # Data stack = 32mb
-.equ RSTACK,    (BASE + 0x2000000) # Return stack = 32mb
+.equ BASE,     0x80000000          # Kernel loaded here
 .equ PLIC,     0x0c000000          # PLIC base address
 .equ UART,     0x10000000          # UART base address
 .equ UART_IRQ, 10                  # IRQ register #
@@ -15,26 +13,25 @@
 .equ LSR,      5                   # Line control
 
 .equ KBBUF_LEN,   32               # Length of keyboard buffer
-.equ SENDBUF_LEN, 32               # Length of send buffer
 
 .section .text
 .global _start
 
 # Entry point, loaded at BASE
 _start:
-    li sp, DSTACK
-    li s0, RSTACK
+    la sp, DSTACK
+    la s0, RSTACK
     csrr t0, mhartid
     bne t0, zero, .hang
 
-    li t0, UART                    # Enable UART
-    li t1, 0x00                    # Disable UART interrupts
+    la t0, UART                    # Enable UART
+    mv t1, zero                    # Disable UART interrupts
     sb t1, IER(t0)
 
     li t1, (1 << 7)                # Prep to modify DLL and DLM
     sb t1, LCR(t0)
 
-    li t1, 0x00                    # Set bit rate to 38400 bps
+    mv t1, zero                    # Set bit rate to 38400 bps
     sb t1, DLM(t0)
     li t1, 0x03
     sb t1, DLL(t0)
@@ -49,15 +46,13 @@ _start:
     csrr t0, mstatus               # Enable interrupts
     ori t0, t0, 0x08
     csrw mstatus, t0
-    csrr t0, mie
-    li t1, (1 << 11)
-    or t0, t0, t1
-    csrw mie, t0                   # Enable external interrupts
+
+    li t0, (1 << 11)
+    csrrs zero, mie, t0
     la t0, trap_handler            # Set trap handler
     csrw mtvec, t0
-
                                    # Configure the PLIC
-    li t0, PLIC                    # PLIC setup
+    la t0, PLIC                    # PLIC setup
     li t1, 1                       # https://wiki.osdev.org/PLIC
     sw t1, (UART_IRQ * 4)(t0)      # Set priority level of UART to 1
     li t1, (1 << UART_IRQ)
@@ -65,7 +60,6 @@ _start:
     sw t1, 0(t0)                   # Enable UART
     li t0, (PLIC + 0x200000)
     sw zero, 0(t0)                 # Set priority threshold to 0
-
 
 #########################################################
 # FORTH machine                                         #
@@ -116,34 +110,8 @@ _start:
 #                                                       #
 #########################################################
 
-.section .text
-fth_main:
-    la t0, dictionary
-    la t1, head_find
-    sd t1, 0(t0)
-
-1:
-    call uart_getc
-    call uart_emit
-    j 1b
-    # get word
-    # if word in dictionary
-        # if compile mode
-            # add code word address to dictionary
-        # else
-            # jmp to code word
-    # else
-        # if number
-            # if compile mode
-                # add code word 'literal' to dictionary
-                # add number to dictionary
-            # else
-                # push to data stack
-        # else
-            # error
-.hang:
-    wfi
-    j .hang
+.equ F_HID, 0x40
+.equ F_IMM, 0x80
 
 .macro PUSHD,reg
     addi sp, sp, -8
@@ -165,17 +133,164 @@ fth_main:
     addi sp, sp, 1
 .endm
 
-.macro NEXT
-    ld a0, 0(a1)
-    addi a1, a1, 8
+.macro RPUSHD,reg
+    addi s0, s0, -8
+    sd \reg, 0(s0)
+.endm
+
+.macro RPOPD,reg
+    ld \reg, 0(s0)
+    addi s0, s0, 8
+.endm
+
+fth_main:
+    call pr_word
+    mv s1, a2                      # s1 = word length
+    call pr_find                   # a2 = execution token
+    beq a2, zero, 2f
+
+    la t0, state
+    ld t0, 0(t0)
+    beq t0, zero, 1f               # runtime mode
+
+    la t0, here
+    ld t1, 0(t0)
+    sd a2, 0(t1)
+    addi t1, t1, 8
+    sd t1, 0(t0)
+    j fth_main
+
+1:
+    la t0, retaddr
+    la t1, fth_main
+    sd t1, 0(t0)
+    la a1, retptr
+    mv a0, a2
     ld t0, 0(a0)
     jr t0
-.endm
+
+2:                                 # Execution token not found
+    mv a2, s1                      # a2 = word length
+    call pr_parse                  # a2 = number
+    la t0, state
+    ld t0, 0(t0)
+    beq t0, zero, 3f
+
+    la t0, code_LIT
+    la t1, here
+    ld t2, 0(t1)
+    sd t0, 0(t2)
+    sd a2, 8(t2)
+    addi t2, t2, 16
+    sd t2, 0(t1)
+    j fth_main
+
+3:
+    PUSHD a2
+    j fth_main
+
+.hang:
+    wfi
+    j .hang
+
+pr_getc:
+    addi sp, sp, -8
+    sd ra, 0(sp)
+
+    la t0, pr_index
+    ld t1, 0(t0)
+    la t2, PREAMBLE
+    add t2, t2, t1
+    lbu a2, 0(t2)
+    addi t1, t1, 1
+    sd t1, 0(t0)
+
+    ld ra, 0(sp)
+    add sp, sp, 8
+    ret
+
+pr_word:
+    addi sp, sp, -8
+    sd ra, 0(sp)
+
+    li s1, '!'
+1:
+    call pr_getc
+    blt a2, s1, 1b
+
+    la s2, wordscratch
+2:
+    sb a2, 0(s2)
+    addi s2, s2, 1
+    call pr_getc
+    bge a2, s1, 2b
+
+    la t0, wordscratch
+    sub a2, s2, t0
+    ld ra, 0(sp)
+    add sp, sp, 8
+    ret
+
+# a2 = length of word scratch
+pr_find:
+    la a3, wordscratch             # a3 = wordscratch
+    la a4, dictionary              # a4 = definition
+1:
+    beq a4, zero, 3f
+    ld t0, 0(a4)                   # t0 = next definition
+    lbu t1, 8(a4)                  # t1 = length/flags of def name
+    andi t2, t1, 0x3f              # t2 = length of def name
+    bne t2, a2, 4f                 # if lengths not equal, continue
+    andi t2, t1, F_HID
+    bne t2, zero, 4f               # If hidden, continue
+    addi t1, a4, 9                 # t1 = def name
+    mv t2, a3                      # t2 = wordscratch
+    mv t3, zero                    # t3 = counter
+2:
+    lb t4, 0(t1)                   # t4 = defname[counter]
+    lb t5, 0(t2)                   # t5 = wordscratch[counter]
+    bne t4, t5, 4f
+    addi t1, t1, 1
+    addi t2, t2, 1
+    addi t3, t3, 1
+    bne t3, a2, 2b
+    addi t1, t1, 3                 # At the end now, align 4
+    andi t1, t1, (~3)
+    mv a2, t1
+    ret
+3:
+    mv a2, zero
+    ret
+4:
+    mv a4, t0
+    j 1b
+    
+# a2 = wordscratch length
+pr_parse:
+    la a3, wordscratch             # a3 = wordscratch
+    mv a4, zero                    # a4 = counter
+    mv a5, zero                    # a5 = accumulator
+    li t0, '0'
+    li t1, '9'
+    li t2, 10
+1:
+    add t3, a3, a4                 # t3 = wordscratch + counter
+    lbu t3, 0(t3)                  # t3 = byte
+    blt t3, t0, 2f                 # t3 < '0'?
+    bgt t3, t1, 2f                 # t3 > '9'?
+    sub t3, t3, t0                 # a5 = (a5 * 10) + t3 - '0'
+    mul a5, a5, t2
+    add a5, a5, t3
+    addi a4, a4, 1
+    bne a2, a4, 1b                 # counter == length?
+2:
+    mv a2, a5
+    ret
 
 ### NOTE
 # I'm manually specifying the LINK address for hardcoded words,
 # as GAS doesn't allow me to redefine constants and use them
-# in .int directives (redefined symbol cannot be used on reloc)
+# in .qaud directives (redefined symbol cannot be used on reloc)
 #
 # Some other people had issues with this:
 #  - https://sourceforge.net/p/mspgcc/mailman/mspgcc-users/thread/54EAFDE3.8050803%40redhat.com/
@@ -183,92 +298,312 @@ fth_main:
 #
 ###
 
-.macro code,label,name,len,imm,prev
+.equ LINK, 0
+.macro NEXT
+    ld a0, 0(a1)
+    addi a1, a1, 8
+    ld t0, 0(a0)
+    jr t0
+.endm
+
+.macro header,label,name,len,flags,prev
+.balign 4
 .globl head_\label
+.set LINK, .
 head_\label:
-    .int \prev
-    .byte ((\imm << 7) | (\len & 0x3f))
+    .quad \prev
+    .byte (\flags | (\len & 0x3f))
     .ascii "\name"
-    .align 4
-    .globl \label
+    .balign 4
+.endm
+
+.macro code,label,name,len,flags,prev
+header \label,\name,\len,\flags,\prev
+.globl \label
 \label:
-    .int code_\label
-    .globl code_\label
+    .quad code_\label
+
+.globl code_\label
 code_\label:
 .endm
 
-# Debug
-# Print out a2 in hex
-code dbg,"DBG",3,0,0
-    li a2, ~0
+.macro word,label,name,len,flags,prev
+header \label,\name,\len,\flags,\prev
+.globl \label
+\label:
+    .quad INTERP
+
+data_\label:
+.endm
+
+.balign 4
+.globl INTERP
+INTERP:
+    RPUSHD a1
+    addi a1, a0, 8
+    NEXT
+
+# DBG ( n1 -- )
+code DBG,"DBG",3,0,0
+    POPD a2
     call uart_dbg
     NEXT
 
-# Get execution token 
-code gca,"GXT",3,0,head_dbg
-    POPD t0
-    addi t0, t0, 8
-    lbu t1, 0(t0)
-    andi t1, t1, 0x3f
-    add t0, t0, t1
-    addi t0, t0, 4                 # +1 skip over len byte
-    andi t0, t0, (~3)              # align to 4 bytes
+# EXIT ( -- )
+# Pops back to the previous caller.
+code EXIT,"EXIT",4,0,head_DBG
+    RPOPD a1
+    NEXT
+
+# LIT ( -- n1 )
+# Pushes the next cell in the dictionary to the stack.
+code LIT,"LIT",3,F_IMM,head_EXIT
+    ld t0, 0(a1)
+    addi a1, a1, 8
     PUSHD t0
     NEXT
 
-# Word
-# Get word from serial input
-code word,"WORD",4,0,head_gxt
-    mv s1, zero
-1:
-    call uart_getc
-    li t0, '!'
-    blt a2, t0, 2f
-    PUSHB a2
-    addi s1, s1, 1
-    j 1b
-2:
-    PUSHD s1
+# DUP ( n1 -- n1 n1 )
+code DUP,"DUP",3,0,head_LIT
+    ld t0, 0(sp)
+    PUSHD t0
     NEXT
 
-# Find
-# Pushes address of word in dictionary, else null
-code find,"FIND",4,0,head_word
-    POPD s1                        # s1 = length of name
-    addi s2, s1, -1
-    add s2, sp, s2                 # s2 = start of chars
-    la t0, dictionary
-    ld s3, 0(t0)                   # s3 = link
-1:
-    beq s3, zero, 3f
-    ld t0, 0(s3)                   # t0 = Next link
-    lbu t1, 8(s3)                  # t1 = Length of dict name
-    andi t1, t1, 0x3f
-    bne s1, t1, 4f                 # If s1 != t1, continue
-
-    addi t1, s3, 9                 # t1 = start of dict name
-    mv t2, s2                      # t2 = start of name
-    mv t3, zero                    # t3 = counter
-
-2:
-    add t4, t2, t3                 # t4 = left char
-    add t5, t1, t3                 # t5 = right char
-    bne t4, t5, 4f                 # If t4 != t5, continue
-    addi t3, t3, 1                 # Increment counter (t3)
-    bne t3, s1, 2b                 # If t3 != s1, check next char
-
-3:
-    mv sp, s2
-    addi sp, sp, 1
-    PUSHD s3
+# 2DUP ( n1 n2 -- n1 n2 n1 n2 )
+code TDUP,"2DUP",4,0,head_DUP
+    ld t0, 8(sp)
+    ld t1, 0(sp)
+    addi sp, sp, -16
+    sd t0, 8(sp)
+    sd t1, 0(sp)
     NEXT
 
-4:
-    mv s3, t0
-    j 1b
+# SWAP ( n1 n2 -- n2 n1 )
+code SWAP,"SWAP",4,0,head_TDUP
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    sd t0, 8(sp)
+    sd t1, 0(sp)
+    NEXT
 
+# + ( n1 n2 -- n3 )
+code ADD,"+",1,0,head_SWAP
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    add t1, t1, t0
+    sd t1, 8(sp)
+    addi sp, sp, 8
+    NEXT
+
+# - ( n1 n2 -- n3 )
+code SUB,"-",1,0,head_ADD
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    sub t1, t1, t0
+    sd t1, 8(sp)
+    addi sp, sp, 8
+    NEXT
+
+# * ( n1 n2 -- n3 )
+code MUL,"*",1,0,head_SUB
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    mul t1, t1, t0
+    sd t1, 8(sp)
+    addi sp, sp, 8
+    NEXT
+
+# / ( n1 n2 -- n3 )
+code DIV,"/",1,0,head_MUL
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    div t1, t1, t0
+    sd t1, 8(sp)
+    addi sp, sp, 8
+    NEXT
+
+# % ( n1 n2 -- n3 )
+code REM,"%",1,0,head_DIV
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    rem t1, t1, t0
+    sd t1, 8(sp)
+    addi sp, sp, 8
+    NEXT
+
+# = ( n1 n2 -- n3)
+code EQL,"=",1,0,head_REM
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    sub t0, t0, t1
+    seqz t0, t0
+    sd t0, 8(sp)
+    addi sp, sp, 8
+    NEXT
+    
+# 0= ( n1 -- n2 )
+code ZEQL,"0=",2,0,head_EQL
+    ld t0, 0(sp)
+    seqz t0, t0
+    sd t0, 0(sp)
+    NEXT
+
+# < ( n1 n2 -- n3 )
+code LT,"<",1,0,head_ZEQL
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    slt t1, t1, t0
+    sd t1, 8(sp)
+    addi sp, sp, 8
+    NEXT
+
+# > ( n1 n2 -- n3 )
+code GT,">",1,0,head_LT
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    slt t1, t0, t1
+    sd t1, 8(sp)
+    addi sp, sp, 8
+    NEXT
+
+# <= ( n1 n2 -- n3 )
+code LTE,"<=",2,0,head_GT
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    sub t2, t1, t0
+    seqz t2, t2
+    slt t1, t1, t0
+    or t1, t1, t2
+    sd t1, 8(sp)
+    addi sp, sp, 8
+
+# <= ( n1 n2 -- n3 )
+code GTE,">=",2,0,head_LTE
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    sub t2, t1, t0
+    seqz t2, t2
+    slt t1, t0, t1
+    or t1, t1, t2
+    sd t1, 8(sp)
+    addi sp, sp, 8
+
+# <> ( n1 n2 -- n3 )
+word NEQL,"<>",2,0,head_GTE
+    .quad EQL
+    .quad ZEQL
+    .quad EXIT
+
+# BRANCH ( -- )
+# Adds the next compiled cell to a1.
+code BRANCH,"BRANCH",6,0,head_NEQL
+    ld t0, 0(a1)
+    add a1, a1, t0
+    NEXT
+
+# BRANCH0 ( n1 -- )
+# Adds the next compiled cell to a1, if n1 is zero
+code BRANCH0,"BRANCH0",7,0,head_BRANCH
+    POPD t0
+    beq t0, zero, code_BRANCH
+    addi a1, a1, 8
+    NEXT
+
+# \ ( -- )
+# Single line comment that eats chars till it reaches a newline
+# TODO: reimplement in words
+code COMMENT,"\\",1,F_IMM,head_BRANCH0
+    li s1, '\n'
+1:
+    call pr_getc
+    bne a2, s1, 1b
+    NEXT
+
+# CELLS ( n1 -- n2 )
+# n2 = n1 * sizeof(cell)
+# sizeof(cell) = 8
+code CELLS,"CELLS",5,0,head_COMMENT
+    ld t0, 0(sp)
+    slli t0, t0, 3
+    sd t0, 0(sp)
+    NEXT
+
+# CELL ( -- n1 )
+# Returns the size of 1 cell
+word CELL,"CELL",4,0,head_CELLS
+    .quad LIT
+    .quad 8
+    .quad EXIT
+
+# >R ds: ( n1 -- )
+#    rs: ( -- n1 )
+# Moves value from data stack to return stack.
+code TO_R,">R",2,0,head_CELL
+    POPD t0
+    RPUSHD t0
+    NEXT
+
+# R> ds: ( -- n1 )
+#    rs: ( n1 -- )
+# Moves value from return stack to data stack.
+code R_FROM,"R>",2,0,head_TO_R
+    RPOPD t0
+    PUSHD t0
+    NEXT
+
+# ! ( n1 addr -- )
+# Stores n1 in addr.
+code STORE,"!",1,0,head_R_FROM
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    sd t1, 0(t0)
+    addi sp, sp, 16
+    NEXT
+
+# @ ( addr -- n1 )
+# Fetches the value at addr.
+code FETCH,"@",1,0,head_STORE
+    ld t0, 0(sp)
+    ld t0, 0(t0)
+    sd t0, 0(sp)
+    NEXT
+
+# HERE ( -- addr )
+# Returns address of here, the data space marker.
+# addr -> here -> ds marker
+code HERE,"HERE",4,0,head_FETCH
+    la t0, here
+    PUSHD t0
+    NEXT
+
+# ALLOT ( n -- )
+# Increases here by n bytes.
+# TODO: align
+word ALLOT,"ALLOT",5,0,head_HERE
+    .quad HERE, FETCH, ADD
+    .quad HERE, STORE
+    .quad EXIT
+
+# , ( n1 -- )
+# Allocates 1 cell in the data space and stores n1 there.
+word COMMA,(","),1,0,head_ALLOT
+    .quad HERE, FETCH, STORE
+    .quad CELL, ALLOT
+    .quad EXIT
+
+word CREATE,"CREATE",6,0,head_COMMA
+    .quad LIT, dictionary, FETCH
+    .quad COMMA, 
+    
 .section .data
-dictionary: .int 0
+retaddr:     .quad 0
+retptr:      .quad retaddr
+state:       .quad 0
+here:        .quad 0
+dictionary:  .quad LINK
+
+pr_index:    .quad 0
+wordscratch: .zero (0x3f + 8)
 
 #########################################################
 # I/O                                                   #
@@ -282,13 +617,15 @@ dictionary: .int 0
 #  - gets next char from keyboard queue, blocks if none #
 #########################################################
 
+.section .text
 uart_dbg:
-    add sp, sp, -40                # Save temporaries, as we're debugging here
+    add sp, sp, -48                # Save temporaries, as we're debugging here
     sd t0, 0(sp)
     sd t1, 8(sp)
     sd t2, 16(sp)
     sd t3, 24(sp)
     sd t4, 32(sp)
+    sd a2, 40(sp)
 
     li t0, UART
     li t1, 0xf000000000000000
@@ -323,7 +660,8 @@ uart_dbg:
     ld t2, 16(sp)
     ld t3, 24(sp)
     ld t4, 32(sp)
-    add sp, sp, 40
+    ld a2, 40(sp)
+    add sp, sp, 48
     ret
 
 uart_emit:
@@ -364,8 +702,8 @@ uart_handler:
     sb zero, 0(t1)
 
 1:
-    lbu s1, IIR(t0)                # Save IIR, best to read once
-    andi t1, s1, 0b00001110        # Received data
+    lbu t1, IIR(t0)                # Save IIR, best to read once
+    andi t1, t1, 0b00001110        # Received data
     li t2, 0b00000100
     bne t1, t2, 3f
 
@@ -395,26 +733,37 @@ uart_handler:
 #  - UART interrupts                                    #
 #########################################################
 
-.align 4
+.balign 4
 trap_handler:
-    addi sp, sp, -136              # Save registers
+    addi sp, sp, -224              # Save registers
     sd ra, 0(sp)
     sd s0, 8(sp)
-    sd t0, 16(sp)
-    sd t1, 24(sp)
-    sd t2, 32(sp)
-    sd a0, 40(sp)
-    sd a1, 48(sp)
-    sd a2, 56(sp)
-    sd a3, 64(sp)
-    sd a4, 72(sp)
-    sd a5, 80(sp)
-    sd a6, 88(sp)
-    sd a7, 96(sp)
-    sd t3, 104(sp)
-    sd t4, 112(sp)
-    sd t5, 120(sp)
-    sd t6, 128(sp)
+    sd s1, 16(sp)
+    sd t0, 24(sp)
+    sd t1, 32(sp)
+    sd t2, 40(sp)
+    sd a0, 48(sp)
+    sd a1, 56(sp)
+    sd a2, 64(sp)
+    sd a3, 72(sp)
+    sd a4, 80(sp)
+    sd a5, 88(sp)
+    sd a6, 96(sp)
+    sd a7, 104(sp)
+    sd s2, 112(sp)
+    sd s3, 120(sp)
+    sd s4, 128(sp)
+    sd s5, 136(sp)
+    sd s6, 144(sp)
+    sd s7, 152(sp)
+    sd s8, 160(sp)
+    sd s9, 168(sp)
+    sd s10, 176(sp)
+    sd s11, 184(sp)
+    sd t3, 192(sp)
+    sd t4, 200(sp)
+    sd t5, 208(sp)
+    sd t6, 216(sp)
 
     csrr t0, mcause
     li t1, 0x800000000000000b
@@ -426,30 +775,40 @@ trap_handler:
     li t2, UART_IRQ
     bne s0, t2, 1f
     call uart_handler
-    j 1f
 
 1:
     li t0, (PLIC + 0x200004)       # Tell PLIC we completed interrupt
     sw s0, 0(t0)
 
-    ld ra, 0(sp)                   # Recall registers
+    ld ra, 0(sp)
     ld s0, 8(sp)
-    ld t0, 16(sp)
-    ld t1, 24(sp)
-    ld t2, 32(sp)
-    ld a0, 40(sp)
-    ld a1, 48(sp)
-    ld a2, 56(sp)
-    ld a3, 64(sp)
-    ld a4, 72(sp)
-    ld a5, 80(sp)
-    ld a6, 88(sp)
-    ld a7, 96(sp)
-    ld t3, 104(sp)
-    ld t4, 112(sp)
-    ld t5, 120(sp)
-    ld t6, 128(sp)
-    addi sp, sp, 136
+    ld s1, 16(sp)
+    ld t0, 24(sp)
+    ld t1, 32(sp)
+    ld t2, 40(sp)
+    ld a0, 48(sp)
+    ld a1, 56(sp)
+    ld a2, 64(sp)
+    ld a3, 72(sp)
+    ld a4, 80(sp)
+    ld a5, 88(sp)
+    ld a6, 96(sp)
+    ld a7, 104(sp)
+    ld s2, 112(sp)
+    ld s3, 120(sp)
+    ld s4, 128(sp)
+    ld s5, 136(sp)
+    ld s6, 144(sp)
+    ld s7, 152(sp)
+    ld s8, 160(sp)
+    ld s9, 168(sp)
+    ld s10, 176(sp)
+    ld s11, 184(sp)
+    ld t3, 192(sp)
+    ld t4, 200(sp)
+    ld t5, 208(sp)
+    ld t6, 216(sp)
+    addi sp, sp, 224
 
     mret
 
@@ -458,3 +817,7 @@ trap_handler:
 kbbuf: .zero 32
 kbidx: .byte 0
 sendbusy: .byte 0
+
+.section .rodata
+PREAMBLE:
+    .incbin "kernel/preamble.fth"
