@@ -29,4 +29,5 @@ SECTIONS {
 
     DSTACK = . + 0x2000000;
     RSTACK = . + 0x4000000;
+    DSTART = . + 0x6000000;
 }

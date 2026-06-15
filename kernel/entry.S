@@ -35,7 +35,7 @@ _start:
     sb t1, DLM(t0)
     li t1, 0x03
     sb t1, DLL(t0)
-    sb t1, LCR(t0)
+    sb t1, LCR(t0)                 # Set size to 8 bits
 
     li t1, 0x07                    # Enable and clear FIFO
     sb t1, FCR(t0)
@@ -123,16 +123,6 @@ _start:
     addi sp, sp, 8
 .endm
 
-.macro PUSHB,reg
-    addi sp, sp, -1
-    sb \reg, 0(sp)
-.endm
-
-.macro POPB,reg
-    lb \reg, 0(sp)
-    addi sp, sp, 1
-.endm
-
 .macro RPUSHD,reg
     addi s0, s0, -8
     sd \reg, 0(s0)
@@ -147,7 +137,15 @@ fth_main:
     call pr_word
     mv s1, a2                      # s1 = word length
     call pr_find                   # a2 = execution token
+    #call uart_dbg
     beq a2, zero, 2f
+
+    mv s1, a2
+    call pr_cwa
+
+    lbu t0, 8(s1)
+    andi t0, t0, F_IMM
+    bne t0, zero, 1f
 
     la t0, state
     ld t0, 0(t0)
@@ -176,7 +174,7 @@ fth_main:
     ld t0, 0(t0)
     beq t0, zero, 3f
 
-    la t0, code_LIT
+    la t0, LIT
     la t1, here
     ld t2, 0(t1)
     sd t0, 0(t2)
@@ -235,6 +233,7 @@ pr_word:
 pr_find:
     la a3, wordscratch             # a3 = wordscratch
     la a4, dictionary              # a4 = definition
+    ld a4, 0(a4)
 1:
     beq a4, zero, 3f
     ld t0, 0(a4)                   # t0 = next definition
@@ -254,9 +253,7 @@ pr_find:
     addi t2, t2, 1
     addi t3, t3, 1
     bne t3, a2, 2b
-    addi t1, t1, 3                 # At the end now, align 4
-    andi t1, t1, (~3)
-    mv a2, t1
+    mv a2, a4
     ret
 3:
     mv a2, zero
@@ -265,6 +262,16 @@ pr_find:
     mv a4, t0
     j 1b
     
+# a2 = start of header
+# returns address of code word.
+pr_cwa:
+    lbu t0, 8(a2)
+    andi t0, t0, 0x3f
+    add a2, a2, t0
+    addi a2, a2, 12
+    andi a2, a2, (~3)
+    ret
+
 # a2 = wordscratch length
 pr_parse:
     la a3, wordscratch             # a3 = wordscratch
@@ -341,17 +348,38 @@ data_\label:
 INTERP:
     RPUSHD a1
     addi a1, a0, 8
+    ld a0, 0(a1)
+    addi a1, a1, 8
+    ld t0, 0(a0)
+    jr t0
+
+code HANG,"HANG",4,0,0
+    j .
+
+# DBG ( n1 -- n1 )
+code DBG,"DBG",3,0,head_HANG
+    ld a2, 0(sp)
+    call uart_dbg
     NEXT
 
-# DBG ( n1 -- )
-code DBG,"DBG",3,0,0
+# EMIT ( n1 -- )
+# n1 is of course the size of a cell, but only
+# the lower 8-bits of it are actually sent to UART.
+code EMIT,"EMIT",4,0,head_DBG
     POPD a2
-    call uart_dbg
+    call uart_emit
+    NEXT
+
+# GETC ( -- n1 )
+# Returns a char (in the size of a cell)
+code GETC,"GETC",4,0,head_EMIT
+    call uart_getc
+    PUSHD a2
     NEXT
 
 # EXIT ( -- )
 # Pops back to the previous caller.
-code EXIT,"EXIT",4,0,head_DBG
+code EXIT,"EXIT",4,0,head_GETC
     RPOPD a1
     NEXT
 
@@ -378,8 +406,19 @@ code TDUP,"2DUP",4,0,head_DUP
     sd t1, 0(sp)
     NEXT
 
+# ROT ( n1 n2 n3 -- n2 n3 n1 )
+code ROT,"ROT",3,0,head_TDUP
+    ld t0, 16(sp)
+    ld t1, 8(sp)
+    ld t2, 0(sp)
+    sd t0, 0(sp)
+    sd t1, 16(sp)
+    sd t2, 8(sp)
+    NEXT
+    
+
 # SWAP ( n1 n2 -- n2 n1 )
-code SWAP,"SWAP",4,0,head_TDUP
+code SWAP,"SWAP",4,0,head_ROT
     ld t0, 0(sp)
     ld t1, 8(sp)
     sd t0, 8(sp)
@@ -568,38 +607,149 @@ code FETCH,"@",1,0,head_STORE
     sd t0, 0(sp)
     NEXT
 
+# C! ( n1 addr -- )
+code CSTORE,"C!",2,0,head_FETCH
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    sb t1, 0(t0)
+    addi sp, sp, 16
+    NEXT
+
+# C@ ( addr -- n1 )
+code CFETCH,"C@",2,0,head_CSTORE
+    ld t0, 0(sp)
+    lbu t0, 0(t0)
+    sd t0, 0(sp)
+    NEXT
+
 # HERE ( -- addr )
 # Returns address of here, the data space marker.
 # addr -> here -> ds marker
-code HERE,"HERE",4,0,head_FETCH
+code HERE,"HERE",4,0,head_CFETCH
     la t0, here
     PUSHD t0
     NEXT
 
-# ALLOT ( n -- )
-# Increases here by n bytes.
-# TODO: align
-word ALLOT,"ALLOT",5,0,head_HERE
+# ALIGN ( -- )
+# Aligns here to 4 bytes.
+code ALIGN,"ALIGN",5,0,head_HERE
+    la t0, here
+    ld t1, 0(t0)
+    addi t1, t1, 3
+    andi t1, t1, (~3)
+    sd t1, 0(t0)
+    NEXT
+
+# ALLOTB ( n -- )
+# Increases here by n bytes, but doesn't align.
+word ALLOTB,"ALLOTB",5,0,head_ALIGN
     .quad HERE, FETCH, ADD
     .quad HERE, STORE
     .quad EXIT
 
+# ALLOT ( n -- )
+# Increases here by n bytes, and aligns to 4 byte boundary.
+word ALLOT,"ALLOT",5,0,head_ALLOTB
+    .quad ALLOTB, ALIGN
+    .quad EXIT
+
 # , ( n1 -- )
 # Allocates 1 cell in the data space and stores n1 there.
-word COMMA,(","),1,0,head_ALLOT
-    .quad HERE, FETCH, STORE
+word COMMA,"\x2c",1,0,head_ALLOT
+    .quad HERE
+    .quad FETCH
+    .quad STORE
     .quad CELL, ALLOT
     .quad EXIT
 
-word CREATE,"CREATE",6,0,head_COMMA
-    .quad LIT, dictionary, FETCH
-    .quad COMMA, 
+# C, ( n1 -- )
+# Allocates 1 byte in the data space and stores the lower byte of n1 there.
+word CCOMMA,"C\x2c",2,0,head_COMMA
+    .quad HERE, FETCH, CSTORE
+    .quad LIT, 1, ALLOTB
+    .quad EXIT
+
+# WORD (...spaces"word" -- caddr n1 )
+# Reads a word from the preamble, returns an address to wordscratch
+# and n1 represents the length.
+#
+# Importantly, this doesn't read from UART. The preamble redefines
+# this word later so that it does, but for now it must read from the
+# preamble.
+code WORD,"WORD",4,0,head_CCOMMA
+    call pr_word
+    #addi sp, sp, -16
+    la t0, wordscratch
+    PUSHD t0
+    PUSHD a2
+
+    #sd a2, 0(sp)
+    NEXT
+
+# MOVE ( addr1 addr2 n1 -- )
+# Copies n1 bytes from addr1 to addr2.
+code MOVE,"MOVE",4,0,head_WORD
+    ld t0, 0(sp)
+    ld t1, 8(sp)
+    ld t2, 16(sp)
+    addi sp, sp, -24
+    mv t3, zero
+1:
+    lbu t4, 0(t2)
+    sb t4, 0(t1)
+    addi t1, t1, 1
+    addi t2, t2, 1
+    addi t3, t3, 1
+    blt t3, t0, 1b
+    NEXT
+
+code LBRACK,"[",1,F_IMM,head_MOVE
+    la t0, state
+    sd zero, 0(t0)
+    NEXT
+
+code RBRACK,"]",1,0,head_LBRACK
+    la t0, state
+    li t1, 1
+    sd t1, 0(t0)
+    NEXT
+    
+# : CREATE
+#       HERE @ dictionary DUP @
+#       , ! 0 C, WORD HERE @ SWAP MOVE
+#       ALIGN interp ,
+word CREATE,"CREATE",6,0,head_RBRACK
+    .quad HERE, FETCH
+    .quad LIT, dictionary
+    .quad DUP
+
+    .quad FETCH
+
+    .quad COMMA
+    .quad STORE # dictionary = here now
+    .quad WORD, DUP, CCOMMA, DUP
+    .quad HERE, FETCH, DUP
+    .quad ROT, ADD, HERE, STORE
+    .quad SWAP, MOVE
+    .quad ALIGN
+    .quad EXIT
+
+word COLON,"\x3a",1,0,head_CREATE
+    .quad CREATE
+    .quad LIT, INTERP, COMMA
+    .quad RBRACK
+    .quad EXIT
+
+word SEMI,"\x3b",1,F_IMM,head_COLON
+    .quad LIT, EXIT, COMMA
+    .quad LBRACK
+    .quad EXIT
     
 .section .data
 retaddr:     .quad 0
 retptr:      .quad retaddr
 state:       .quad 0
-here:        .quad 0
+here:        .quad DSTART
 dictionary:  .quad LINK
 
 pr_index:    .quad 0
@@ -664,16 +814,21 @@ uart_dbg:
     add sp, sp, 48
     ret
 
+# TODO: fix sendbusy
+# Problem: I tell FORTH to emit something...
+# it emits it, but the next time it doens't until I press a key
+# (presumably trigger a UART interrupt). I just wonder why it doesn't
+# get an interrupt when THR is empty...
 uart_emit:
-    la t0, sendbusy
-    lbu t1, 0(t0)
-
-1:
-    bne t1, zero, 1b               # Wait until sendbusy == 0
-    li t2, UART
+#    la t0, sendbusy
+#
+#1:
+#    lbu t1, 0(t0)
+#    bne t1, zero, 1b               # Wait until sendbusy == 0
+    la t2, UART
     sb a2, THR(t2)                 # Write byte
-    addi t1, t1, 1
-    sb t1, 0(t0)                   # Set sendbusy to 1
+#    addi t1, t1, 1
+#    sb t1, 0(t0)                   # Set sendbusy to 1
     ret
 
 uart_getc:
@@ -695,17 +850,22 @@ uart_handler:
     sd ra, 0(sp)
 
     li t0, UART
+    lbu t1, IIR(t0)
     lbu t2, LSR(t0)
-    andi t2, t2, 0b00100000
+    andi t2, t2, (1 << 5)
     beq t2, zero, 1f
     la t1, sendbusy
     sb zero, 0(t1)
 
 1:
-    lbu t1, IIR(t0)                # Save IIR, best to read once
-    andi t1, t1, 0b00001110        # Received data
-    li t2, 0b00000100
-    bne t1, t2, 3f
+    lbu t1, IER(t0)
+    andi t1, t1, (1 << 0)
+    beq t1, zero, 3f
+
+    #lbu t1, IIR(t0)                # Save IIR, best to read once
+    #andi t1, t1, 0b00001110        # Received data
+    #li t2, 0b00000100
+    #bne t1, t2, 3f
 
     la t2, kbidx
     li t4, KBBUF_LEN
